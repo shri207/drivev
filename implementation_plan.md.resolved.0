@@ -1,0 +1,187 @@
+# Unified Cloud Storage System Architecture - "Project Chimera"
+
+## 1. Executive Summary
+"Project Chimera" is a unified virtual filesystem that aggregates multiple free cloud storage accounts (Google Drive, Dropbox, OneDrive) into a single, logical, encrypted drive. It provides redundancy, increased capacity, and privacy by sharding data across providers.
+
+## 2. High-Level Architecture
+
+The system follows a microservices architecture to segregate the heavy I/O of file processing from metadata management.
+
+```mermaid
+graph TD
+    Client[Web Client / Desktop Agent] -->|HTTPS| LB[Load Balancer]
+    LB --> Gateway[API Gateway]
+    
+    Gateway --> Auth[Auth Service]
+    Gateway --> Meta[Metadata Service]
+    Gateway --> Block[Block/Stream Service]
+    
+    Auth --> DB[(Postgres/Redis)]
+    Meta --> DB
+    
+    Block -->|Stream| Encrypt[Encryption Engine]
+    Encrypt -->|Chunks| Manager[Transfer Manager]
+    
+    Manager -->|API| GDrive[Google Drive]
+    Manager -->|API| OD[OneDrive]
+    Manager -->|API| DBX[Dropbox]
+    
+    Manager -.->|Queue| Worker[Background Workers]
+    Worker -->|Retry/Sync| Manager
+```
+
+### Core Components
+1.  **Client (Web/Desktop)**:
+    *   **Web**: React/Next.js. Handles file selection, drag-and-drop, generic file management.
+    *   **Standard Mode**: Uploads to Backend.
+    *   **Zero-Knowledge Mode (Adanced)**: WASM-based inc-browser encryption and chunking (heavy CPU/RAM usage, but maximum privacy).
+    *   **Desktop**: Electron/Rust. Virtual File System driver (FUSE/Dokany) for native OS mounting.
+
+2.  **Auth Service**:
+    *   Manages user identity (JWT).
+    *   Manages **Provider OAuth Tokens**. Critical: Needs secure storage for refresh tokens.
+    *   Handles token rotation and refreshing automatically.
+
+3.  **Metadata Service**:
+    *   Stores the "Virtual File System" (VFS) tree.
+    *   Maps Virtual Files -> List of Chunks -> Locations on Providers.
+    *   Doesn't touch binary data, strictly relational structural data.
+
+4.  **Block/Stream Service (The Engine)**:
+    *   **Ingest**: Receives file streams.
+    *   **Chunking**: Splits stream into fixed-size chunks (e.g., 4MB, 16MB) or variable (CDC).
+    *   **Process**: Compresses (Zstd) -> Encrypts (AES-256-GCM) -> Erasure Codes (Reed-Solomon).
+    *   **Distribute**: Pushes chunks to optimal providers based on available space and rate limits.
+
+5.  **Background Workers**:
+    *   Housekeeping: Token refresh, Re-balancing (if a drive gets full), Scrubbing (deleting orphaned chunks), Trash cleanup.
+
+---
+
+## 3. Technology Stack
+
+### Backend
+*   **Language**: **Go (Golang)**. 
+    *   *Why*: Superior concurrency primitives (goroutines) for handling thousands of simultaneous upload streams and extensive I/O waiting without overhead.
+*   **Web Framework**: Fiber or Echo (Go), or NestJS (Node) if team prefers TS. *Recommendation: Go.*
+*   **Orchestration**: Kubernetes (K8s) or Docker Swarm.
+
+### Frontend
+*   **Framework**: **Next.js (React)**.
+*   **State Management**: Zustand (lightweight) or TanStack Query (perfect for async file lists).
+*   **Cryptography**: Web Crypto API / WASM (Rust compiled to WASM for shared logic with desktop).
+
+### Database
+*   **Primary DB**: **PostgreSQL**. Robust, relational, ACID compliance is required for file system integrity.
+*   **Caching/Queue**: **Redis**. Caching file lists, distributed locks (preventing write conflicts), Job queue (BullMQ/Asynq).
+
+---
+
+## 4. Key Technical Strategies
+
+### A. Authentication (OAuth Hub)
+One user = Many Providers.
+*   **Strategy**: Use `passport.js` (Node) or `goth` (Go) for OAuth flows.
+*   **Token Storage**: Encrypt Access/Refresh tokens in DB using a Master Key (KMS).
+*   **Refresh Loop**: A background worker checks for tokens expiring in <5 mins and refreshes them.
+
+### B. File Chunking & Reconstruction (The "RAID 5" of Cloud)
+To store a 100MB file across 3 accounts with 50MB free each:
+1.  **Split**: File -> N chunks.
+2.  **Redundancy (Erasure Coding)**: Use Reed-Solomon (N data shards + M parity shards).
+    *   *Example*: 100MB file -> Split into 4 x 25MB shards. Add 2 x 25MB parity shards. Total: 150MB.
+    *   *Benefit*: Can lose ANY 2 drives (providers) and still recover the file.
+3.  **Distribution**: Upload Shard 1->GDrive, Shard 2->OneDrive, Shard 3->DropBox, etc.
+
+**Simpler MVP Approach (Mirroring):**
+*   Chunk file (10MB blocks).
+*   Upload each chunk to Provider A.
+*   Async queue uploads copy of chunk to Provider B.
+*   *Pros*: Easier to implement. *Cons*: Uses 2x storage.
+
+### C. Metadata Management (Schema)
+
+**Table `users`**
+*   `id`, `email`, `password_hash`, `master_key_salt`
+
+**Table `providers`**
+*   `id`, `user_id`, `type` (gdrive, onedrive), `credentials` (encrypted JSON), `quota_total`, `quota_used`, `is_rate_limited_until`
+
+**Table `files`**
+*   `id`, `user_id`, `parent_id` (floder), `name`, `size`, `mime_type`, `encryption_iv`, `chunk_count`, `erasure_scheme` (e.g. "RS-4-2")
+
+**Table `chunks`**
+*   `id`, `file_id`, `sequence_index`, `size`, `hash` (integrity check)
+
+**Table `chunk_replicas`**
+*   `id`, `chunk_id`, `provider_id`, `remote_file_id` (Google's unique ID), `status` (synced, pending)
+
+### D. Security & Encryption
+**Zero-Knowledge (Ideal)**:
+1.  User enters passphrase.
+2.  Client derives `UserMasterKey`.
+3.  Client generates `FileKey` for upload.
+4.  Data encrypted *before* leaving browser.
+5.  Server sees only blobs.
+
+**Server-Side Encryption (MVP)**:
+1.  Server holds keys (encrypted by user password).
+2.  Data in transit is TLS 1.3.
+3.  Data at rest (on GDrive/OneDrive) is AES-256 encrypted blob.
+4.  Providers cannot read files.
+
+### E. Rate Limit Handling
+*   **Problem**: Providers ban API keys if you hit them too hard.
+*   **Solution**: 
+    1.  **Central "Budget"**: Redis tracks requests/min per provider.
+    2.  **Backpressure**: If GDrive 429s, pause GDrive queue for X seconds, route new chunks to OneDrive.
+    3.  **User-defined Keys**: Allow power users to bring their own API Credentials (Client ID/Secret) to bypass shared quotas.
+
+---
+
+## 5. Deployment & Cost Analysis
+
+### Infrastructure Costs (Assuming 10k Users)
+*   **Primary Cost Driver**: **Egress Bandwidth**. 
+    *   When user downloads, Server downloads from GDrive (Free Ingress) -> Server relays to User ($$ Egress).
+    *   *Estimate*: 10k users * 1GB download/mo = 10TB/mo egress.
+    *   *AWS Data Transfer*: Expensive ($0.09/GB).
+    *   *Solution*: Use **Hetzner / OVH / DigitalOcean** (Cheaper bandwidth) or **Cloudflare R2** as cache.
+*   **Compute**:
+    *   Encryption is CPU heavy. Go is efficient, but 10k users syncing needs an auto-scaling group.
+
+### Deployment Strategy
+1.  **Core**: Kubernetes Cluster on DigitalOcean/Linode (Cost-effective).
+2.  **Database**: Managed Postgres (Reliability).
+3.  **Queues**: Redis.
+
+---
+
+## 6. Implementation Roadmap
+
+### Phase 1: The Core (MVP)
+*   Unified Auth (Google + OneDrive).
+*   Simple File Upload (Server-side encryption).
+*   Basic Metadata (Virtual folders).
+*   Download/Stream back.
+
+### Phase 2: Redundancy & Scale
+*   Implement Erasure Coding (Reed-Solomon).
+*   Worker queues for background replication.
+*   "Smart" upload router (load balance across drives).
+
+### Phase 3: Clients
+*   Desktop Sync Client (Electron/Rust).
+*   Local FUSE mount.
+
+---
+
+## 7. Risks & Monetization
+
+### Risks
+*   **TOS Violations**: Google/Microsoft may flag encrypted blobs as suspicious or ban API keys for "abusive" storage usage. *Mitigation*: User-supplied API keys. Obfuscate file headers.
+*   **Data Loss**: If a user loses access to 4 out of 5 accounts, files might be unrecoverable.
+
+### Monetization
+*   **Freemium**: Free for 3 connected drives.
+*   **Pro**: Unlimited drives, Higher Speed (Priority queue), Support for FTP/S3/WebDAV.
